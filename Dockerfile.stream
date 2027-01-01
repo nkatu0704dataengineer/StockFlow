@@ -6,13 +6,8 @@ ENV TZ=UTC \
 
 WORKDIR /app
 
-# Install Python dependencies for lightweight streaming/ingestion services
-# (excludes delta-spark/PySpark; requirements.txt will be synchronized in Phase 3)
 COPY requirements.txt .
-RUN grep -vE '^(delta-spark|pyspark)' requirements.txt > /tmp/requirements-stream.txt && \
-    pip install --no-cache-dir -r /tmp/requirements-stream.txt && \
-    pip install --no-cache-dir deltalake==0.15.0 psycopg2-binary==2.9.9 && \
-    rm -f /tmp/requirements-stream.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
 

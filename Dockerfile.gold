@@ -5,7 +5,7 @@ ENV TZ=UTC \
     PYTHONUNBUFFERED=1 \
     IVY_CACHE_DIR=/opt/spark-ivy
 
-# Install minimal headless Java runtime required by PySpark
+# Minimal headless Java runtime required by PySpark 3.5.0
 RUN apt-get update && \
     apt-get install -y --no-install-recommends default-jre-headless procps && \
     apt-get clean && \
@@ -14,11 +14,8 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-# Install PySpark + Delta Spark dependencies without relying on a local tarball
-# (Exact dependency versions will be pinned/synchronized in requirements.txt in Phase 3)
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && \
-    pip install --no-cache-dir pyspark==3.5.0 psycopg2-binary==2.9.9
+COPY requirements-gold.txt .
+RUN pip install --no-cache-dir -r requirements-gold.txt
 
 COPY src/ ./src/
 
