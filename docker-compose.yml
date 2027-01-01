@@ -77,8 +77,7 @@ services:
       - stockflow_net
 
   # ============================================================
-  # STREAMING PIPELINE (Profile: streaming — built & verified in Phase 3)
-  # TODO (Phase 2): Add lightweight APScheduler service (yahoo_batch + patch_missing_1m)
+  # STREAMING & SCHEDULER PIPELINE (Profile: streaming — built & verified in Phase 3)
   # ============================================================
   producer:
     profiles: ["streaming"]
@@ -137,6 +136,9 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SILVER_CHECKPOINT_PATH: /app/state/silver_checkpoint.json
+    volumes:
+      - stockflow_silver_state:/app/state
     depends_on:
       kafka:
         condition: service_healthy
@@ -167,6 +169,28 @@ services:
     restart: unless-stopped
     mem_limit: 1536m
     cpus: 1.5
+    networks:
+      - stockflow_net
+
+  scheduler:
+    profiles: ["streaming"]
+    build:
+      context: .
+      dockerfile: Dockerfile.stream
+    container_name: stockflow-scheduler
+    command: ["python", "-u", "src/ingestion/scheduler.py"]
+    env_file: .env
+    environment:
+      TZ: UTC
+      PYTHONPATH: /app
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
     networks:
       - stockflow_net
 
@@ -263,6 +287,7 @@ services:
 volumes:
   stockflow_pg_data:
   stockflow_kafka_data:
+  stockflow_silver_state:
   stockflow_influxdb_data:
   stockflow_grafana_data:
 
