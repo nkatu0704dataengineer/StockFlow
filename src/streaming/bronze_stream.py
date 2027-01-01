@@ -1,53 +1,43 @@
 """
-Bronze Stream Consumer  -  Kafka -> S3 (Parquet / Delta-ready)
+Bronze Stream Consumer - Kafka -> S3 (UTC-Partitioned Parquet).
 
-Consumes normalized TradeMessage records from the
-``finnhub_realtime_trades`` Kafka topic and writes them to AWS S3
-in partitioned Parquet micro-batches.
+Consumes normalized TradeMessage records from ``finnhub_realtime_trades``
+and flushes micro-batches to AWS S3 partitioned by UTC event date:
 
-Architecture
-------------
-  Kafka topic  --(consume)-->  In-memory buffer  --(flush)-->  S3 Parquet
-                                  (every N records or T seconds)
+    s3://<bucket>/bronze/trades/year=YYYY/month=MM/day=DD/batch_<epoch>_<uuid>.parquet
 
-Partitioning strategy on S3::
-
-    s3://<bucket>/bronze/trades/year=2026/month=09/day=27/
-        batch_<timestamp>_<uuid>.parquet
-
-Usage
------
-    python -m src.streaming.bronze_stream
-
-The consumer runs indefinitely until interrupted (Ctrl+C).
+Reliability & Backpressure
+--------------------------
+- Offsets are committed synchronously ONLY after a successful S3 upload
+  (at-least-once delivery).
+- On S3 failure, flush retries use exponential backoff (preventing tight retry
+  storms) and Kafka consumption pauses automatically if the in-memory buffer
+  reaches ``MAX_BUFFER_SIZE`` (preventing OOM).
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import signal
-import sys
 import time
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-import pandas as pd
 import boto3
 from botocore.exceptions import ClientError
-from confluent_kafka import Consumer, KafkaError, KafkaException
+from confluent_kafka import Consumer, KafkaError
+import pandas as pd
 
 from src.config.settings import (
-    KAFKA_BOOTSTRAP_SERVERS,
-    KAFKA_TOPIC_TRADES,
     AWS_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY,
+    KAFKA_BOOTSTRAP_SERVERS,
+    KAFKA_TOPIC_TRADES,
     S3_BUCKET_NAME,
     S3_REGION,
+    validate_settings,
 )
-
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -59,32 +49,70 @@ logging.basicConfig(
 )
 logger = logging.getLogger("stockflow.streaming.bronze")
 
-
 # ---------------------------------------------------------------------------
-# Configuration constants
+# Constants
 # ---------------------------------------------------------------------------
 CONSUMER_GROUP_ID = "stockflow-bronze-consumer"
-
-# Flush thresholds: whichever fires first triggers a write to S3
-BATCH_SIZE = 5_000           # Max records per micro-batch
-FLUSH_INTERVAL_SEC = 30      # Max seconds between flushes
-
-# S3 path prefix
+BATCH_SIZE = 5_000
+MAX_BUFFER_SIZE = 20_000
+FLUSH_INTERVAL_SEC = 30
+INITIAL_RETRY_BACKOFF_SEC = 5.0
+MAX_RETRY_BACKOFF_SEC = 120.0
 S3_BRONZE_PREFIX = "bronze/trades"
+
+
+# ---------------------------------------------------------------------------
+# Pure Partitioning Helper (unit-testable offline)
+# ---------------------------------------------------------------------------
+def partition_records_by_utc_date(
+    records: List[Dict[str, Any]],
+) -> List[tuple[tuple[str, str, str], pd.DataFrame]]:
+    """
+    Convert raw trade dicts into UTC date-partitioned DataFrames.
+
+    Rows with invalid/missing ``source_timestamp`` are dropped with a warning
+    so a single malformed record cannot poison-pill the entire batch.
+    """
+    if not records:
+        return []
+
+    df = pd.DataFrame(records)
+    if "source_timestamp" not in df.columns:
+        logger.warning("Dropping %d records missing 'source_timestamp'", len(df))
+        return []
+
+    trade_time = pd.to_datetime(
+        pd.to_numeric(df["source_timestamp"], errors="coerce"),
+        unit="ms",
+        utc=True,
+        errors="coerce",
+    )
+    valid_mask = trade_time.notna()
+    dropped = int((~valid_mask).sum())
+    if dropped > 0:
+        logger.warning("Dropped %d records with invalid source_timestamp", dropped)
+
+    if not valid_mask.any():
+        return []
+
+    valid_df = df.loc[valid_mask].copy()
+    valid_ts = trade_time.loc[valid_mask]
+    valid_df["_year"] = valid_ts.dt.strftime("%Y")
+    valid_df["_month"] = valid_ts.dt.strftime("%m")
+    valid_df["_day"] = valid_ts.dt.strftime("%d")
+
+    partitions: List[tuple[tuple[str, str, str], pd.DataFrame]] = []
+    for (year, month, day), group_df in valid_df.groupby(["_year", "_month", "_day"]):
+        write_df = group_df.drop(columns=["_year", "_month", "_day"])
+        partitions.append(((str(year), str(month), str(day)), write_df))
+    return partitions
 
 
 # ---------------------------------------------------------------------------
 # S3 Writer
 # ---------------------------------------------------------------------------
 class S3ParquetWriter:
-    """
-    Writes pandas DataFrames to S3 as Parquet files.
-
-    Each file is stored with a time-based partition path::
-
-        s3://<bucket>/bronze/trades/year=YYYY/month=MM/day=DD/
-            batch_<epoch>_<short-uuid>.parquet
-    """
+    """Writes micro-batch trade DataFrames to S3 as UTC-partitioned Parquet."""
 
     def __init__(self) -> None:
         self._s3_client = boto3.client(
@@ -105,55 +133,25 @@ class S3ParquetWriter:
         )
 
     def write_batch(self, records: List[Dict[str, Any]]) -> bool:
-        """
-        Convert a list of trade dicts to a Parquet file and upload to S3.
-
-        Parameters
-        ----------
-        records : list[dict]
-            Trade messages deserialized from Kafka.
-
-        Returns
-        -------
-        bool
-            True if upload succeeded, False otherwise.
-        """
+        """Write records to S3 grouped by UTC event date; returns True on success."""
         if not records:
             return True
 
         try:
-            df = pd.DataFrame(records)
+            partitions = partition_records_by_utc_date(records)
+            if not partitions:
+                # All records were malformed; acknowledge so consumer does not stall
+                return True
 
-            # Parse source_timestamp to extract partition columns
-            df["trade_time"] = pd.to_datetime(
-                df["source_timestamp"], unit="ms", utc=True
-            )
-            df["year"] = df["trade_time"].dt.strftime("%Y")
-            df["month"] = df["trade_time"].dt.strftime("%m")
-            df["day"] = df["trade_time"].dt.strftime("%d")
-
-            # Group by date partition and write separate files
-            for (year, month, day), group_df in df.groupby(
-                ["year", "month", "day"]
-            ):
+            for (year, month, day), write_df in partitions:
                 partition_path = (
-                    f"{S3_BRONZE_PREFIX}/"
-                    f"year={year}/month={month}/day={day}/"
+                    f"{S3_BRONZE_PREFIX}/year={year}/month={month}/day={day}/"
                 )
                 batch_id = str(uuid.uuid4())[:8]
                 epoch = int(time.time())
-                filename = f"batch_{epoch}_{batch_id}.parquet"
-                s3_key = f"{partition_path}{filename}"
+                s3_key = f"{partition_path}batch_{epoch}_{batch_id}.parquet"
 
-                # Drop helper columns before writing
-                write_df = group_df.drop(
-                    columns=["trade_time", "year", "month", "day"]
-                )
-
-                # Write Parquet to bytes buffer
                 parquet_buffer = write_df.to_parquet(index=False)
-
-                # Upload to S3
                 self._s3_client.put_object(
                     Bucket=self._bucket,
                     Key=s3_key,
@@ -194,36 +192,30 @@ class S3ParquetWriter:
 # ---------------------------------------------------------------------------
 class BronzeStreamConsumer:
     """
-    Kafka consumer that buffers trade messages and periodically
-    flushes them to S3 as Parquet micro-batches.
-
-    Flush triggers
-    --------------
-    1. Buffer reaches ``BATCH_SIZE`` records.
-    2. ``FLUSH_INTERVAL_SEC`` seconds have elapsed since last flush.
-
-    Kafka offsets are committed AFTER a successful S3 write,
-    providing at-least-once delivery semantics.
+    Kafka consumer with manual post-flush offset commit, exponential retry
+    backoff on S3 failure, and partition pause/resume backpressure.
     """
 
     def __init__(self) -> None:
+        validate_settings("bronze")
+
         self._consumer = self._build_consumer()
         self._writer = S3ParquetWriter()
         self._buffer: List[Dict[str, Any]] = []
-        self._last_flush_time: float = time.time()
+        self._last_flush_time: float = time.monotonic()
+        self._retry_backoff_sec: float = INITIAL_RETRY_BACKOFF_SEC
+        self._next_retry_at: float = 0.0
+        self._paused: bool = False
         self._running: bool = False
         self._total_consumed: int = 0
 
     @staticmethod
     def _build_consumer() -> Consumer:
-        """Create a confluent-kafka Consumer instance."""
         conf = {
             "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
             "group.id": CONSUMER_GROUP_ID,
             "auto.offset.reset": "earliest",
-            # Disable auto-commit; we commit manually after S3 write
             "enable.auto.commit": False,
-            # Performance tuning
             "fetch.min.bytes": 1024,
             "fetch.wait.max.ms": 500,
             "max.poll.interval.ms": 300_000,
@@ -238,62 +230,94 @@ class BronzeStreamConsumer:
         )
         return consumer
 
+    def _pause_consumption(self) -> None:
+        if self._paused:
+            return
+        assigned = self._consumer.assignment()
+        if assigned:
+            self._consumer.pause(assigned)
+            self._paused = True
+            logger.warning(
+                "Backpressure: paused %d Kafka partitions (buffer=%d >= max=%d)",
+                len(assigned),
+                len(self._buffer),
+                MAX_BUFFER_SIZE,
+            )
+
+    def _resume_consumption(self) -> None:
+        if not self._paused:
+            return
+        assigned = self._consumer.assignment()
+        if assigned:
+            self._consumer.resume(assigned)
+            logger.info("Backpressure cleared: resumed %d Kafka partitions", len(assigned))
+        self._paused = False
+
     def _should_flush(self) -> bool:
-        """Check if the buffer should be flushed to S3."""
+        if not self._buffer:
+            return False
+        now = time.monotonic()
+        if self._next_retry_at > 0.0:
+            return now >= self._next_retry_at
         if len(self._buffer) >= BATCH_SIZE:
             return True
-        if time.time() - self._last_flush_time >= FLUSH_INTERVAL_SEC:
+        if now - self._last_flush_time >= FLUSH_INTERVAL_SEC:
             return True
         return False
 
     def _flush_buffer(self) -> None:
-        """Write buffered records to S3 and commit Kafka offsets."""
         if not self._buffer:
-            self._last_flush_time = time.time()
+            self._last_flush_time = time.monotonic()
             return
 
         batch_size = len(self._buffer)
-        logger.info("Flushing buffer -> %d records to S3 ...", batch_size)
+        logger.info("Flushing buffer -> %d records to S3...", batch_size)
 
         success = self._writer.write_batch(self._buffer)
+        now = time.monotonic()
 
         if success:
-            # Commit offsets only after successful write
             self._consumer.commit(asynchronous=False)
             self._buffer.clear()
-            self._last_flush_time = time.time()
+            self._last_flush_time = now
+            self._retry_backoff_sec = INITIAL_RETRY_BACKOFF_SEC
+            self._next_retry_at = 0.0
+            self._resume_consumption()
             logger.info(
                 "Flush complete | Total consumed: %d | S3 stats: %s",
                 self._total_consumed,
                 self._writer.stats,
             )
         else:
+            self._next_retry_at = now + self._retry_backoff_sec
             logger.error(
-                "Flush FAILED - keeping %d records in buffer for retry",
+                "Flush FAILED - retaining %d records in buffer; next retry in %.1fs",
                 batch_size,
+                self._retry_backoff_sec,
             )
+            self._retry_backoff_sec = min(
+                MAX_RETRY_BACKOFF_SEC, self._retry_backoff_sec * 2.0
+            )
+            if len(self._buffer) >= MAX_BUFFER_SIZE:
+                self._pause_consumption()
 
     def start(self) -> None:
-        """
-        Subscribe to Kafka topic and begin consuming messages.
-
-        Runs in an infinite loop until ``stop()`` is called.
-        """
+        """Consume from Kafka and flush to S3 until stop() is called."""
         self._running = True
         self._consumer.subscribe([KAFKA_TOPIC_TRADES])
         logger.info(
-            "BronzeStreamConsumer started | "
-            "batch_size=%d | flush_interval=%ds",
+            "BronzeStreamConsumer started | batch_size=%d | max_buffer=%d | flush_interval=%ds",
             BATCH_SIZE,
+            MAX_BUFFER_SIZE,
             FLUSH_INTERVAL_SEC,
         )
 
         try:
             while self._running:
+                # Poll keeps group heartbeats alive even when partitions are paused
                 msg = self._consumer.poll(timeout=1.0)
 
                 if msg is None:
-                    # No message received - check time-based flush
                     if self._should_flush():
                         self._flush_buffer()
                     continue
@@ -310,9 +334,23 @@ class BronzeStreamConsumer:
                         logger.error("Consumer error: %s", msg.error())
                     continue
 
-                # Deserialize and buffer the message
+                # Guard Kafka tombstone messages (value is None)
+                raw_value = msg.value()
+                if raw_value is None:
+                    logger.debug(
+                        "Skipping tombstone message at partition=%d offset=%d",
+                        msg.partition(),
+                        msg.offset(),
+                    )
+                    continue
+
                 try:
-                    trade_data = json.loads(msg.value().decode("utf-8"))
+                    trade_data = json.loads(raw_value.decode("utf-8"))
+                    if not isinstance(trade_data, dict):
+                        logger.warning(
+                            "Skipping non-dict message at offset %d", msg.offset()
+                        )
+                        continue
                     self._buffer.append(trade_data)
                     self._total_consumed += 1
                 except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -323,11 +361,12 @@ class BronzeStreamConsumer:
                     )
                     continue
 
-                # Check size-based flush
+                if len(self._buffer) >= MAX_BUFFER_SIZE:
+                    self._pause_consumption()
+
                 if self._should_flush():
                     self._flush_buffer()
 
-                # Periodic progress log
                 if self._total_consumed % 1_000 == 0:
                     logger.info(
                         "Progress: %d messages consumed | buffer: %d",
@@ -338,19 +377,19 @@ class BronzeStreamConsumer:
         except KeyboardInterrupt:
             logger.info("Interrupted by user")
         finally:
-            # Final flush before shutdown
-            self._flush_buffer()
+            if self._buffer:
+                self._next_retry_at = 0.0
+                self._flush_buffer()
             self._consumer.close()
             logger.info(
-                "BronzeStreamConsumer stopped | "
-                "Total consumed: %d | S3 stats: %s",
+                "BronzeStreamConsumer stopped | Total consumed: %d | S3 stats: %s",
                 self._total_consumed,
                 self._writer.stats,
             )
 
     def stop(self) -> None:
         """Signal the consumer loop to stop."""
-        logger.info("Stopping BronzeStreamConsumer ...")
+        logger.info("Stopping BronzeStreamConsumer...")
         self._running = False
 
 
@@ -362,7 +401,7 @@ def main() -> None:
     consumer = BronzeStreamConsumer()
 
     def _signal_handler(signum: int, frame: Any) -> None:
-        logger.info("Received signal %d, stopping ...", signum)
+        logger.info("Received signal %d, stopping...", signum)
         consumer.stop()
 
     signal.signal(signal.SIGINT, _signal_handler)
