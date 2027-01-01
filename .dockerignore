@@ -1,0 +1,29 @@
+# Git & environment secrets
+.git
+.gitignore
+.env
+.env.*
+
+# Local runtime & scratch directories
+scratch/
+data/
+include/
+silver_checkpoint.json
+
+# Python virtualenvs, caches, and tests
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+
+# Docs, logs, archives, and non-runtime infra
+*.md
+*.log
+*.tar.gz
+infra/observability/
+.DS_Store
+.idea/
+.vscode/

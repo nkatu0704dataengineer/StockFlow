@@ -157,7 +157,7 @@ POSTGRES_HOST=localhost
 POSTGRES_PORT=5433
 POSTGRES_DB=stockflow_gold
 POSTGRES_USER=stockflow
-POSTGRES_PASSWORD=stockflow2026
+POSTGRES_PASSWORD=<YOUR_POSTGRES_PASSWORD>
 
 # Watchlist
 WATCHLIST=AAPL,MSFT,GOOGL,AMZN,NVDA,TSLA,META,BINANCE:BTCUSDT
@@ -213,7 +213,7 @@ This project is deeply integrated with Apache Airflow. Airflow containers should
    - Host: `postgres` *(Docker internal network)*
    - Port: `5432`
    - Database: `stockflow_gold`
-   - User: `stockflow` / Password: `stockflow2026`
+   - User: `stockflow` / Password: `<YOUR_POSTGRES_PASSWORD>`
 
 ---
 

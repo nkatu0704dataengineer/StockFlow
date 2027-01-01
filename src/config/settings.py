@@ -35,5 +35,5 @@ POSTGRES_HOST: str = os.getenv("POSTGRES_HOST", "localhost")
 POSTGRES_PORT: str = os.getenv("POSTGRES_PORT", "5433")
 POSTGRES_DB: str = os.getenv("POSTGRES_DB", "stockflow_gold")
 POSTGRES_USER: str = os.getenv("POSTGRES_USER", "stockflow")
-POSTGRES_PASSWORD: str = os.getenv("POSTGRES_PASSWORD", "stockflow2026")
+POSTGRES_PASSWORD: str = os.getenv("POSTGRES_PASSWORD", "")
 POSTGRES_URL: str = f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
