@@ -1,155 +1,271 @@
-version: '3.8'
+name: stockflow
+
 services:
+  # ============================================================
+  # CORE INFRASTRUCTURE (Default profile)
+  # ============================================================
   kafka:
     image: confluentinc/confluent-local:7.5.0
     container_name: stockflow-kafka
+    # Note: confluent-local:7.5.0 requires root to initialize /var/lib/kafka/data on fresh named volumes
     user: root
     ports:
-    - 9094:9094
-    - 8082:8082
+      - "9094:9094"
+      - "8082:8082"
     environment:
+      TZ: UTC
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9094
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:29093
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:9094
-    networks:
-    - stockflow_net
-  postgres:
-    image: postgres:16-alpine
-    container_name: stockflow-postgres
-    ports:
-    - 5433:5432
-    environment:
-      POSTGRES_USER: stockflow
-      POSTGRES_PASSWORD: stockflow2026
-      POSTGRES_DB: stockflow_gold
     volumes:
-    - ./data/postgres:/var/lib/postgresql/data
+      - stockflow_kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 > /dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    mem_limit: 1280m
+    cpus: 1.5
     networks:
-    - stockflow_net
-  metabase:
-    image: metabase/metabase:v0.52.8.4
-    container_name: stockflow-metabase
-    ports:
-    - 3030:3000
-    environment:
-      MB_DB_TYPE: postgres
-      MB_DB_DBNAME: stockflow_gold
-      MB_DB_PORT: 5432
-      MB_DB_USER: stockflow
-      MB_DB_PASS: stockflow2026
-      MB_DB_HOST: postgres
-    volumes:
-    - ./data/metabase:/metabase-data
-    depends_on:
-    - postgres
-    networks:
-    - stockflow_net
+      - stockflow_net
+
   kafka-ui:
-    image: provectuslabs/kafka-ui:latest
+    image: provectuslabs/kafka-ui:v0.7.2
     container_name: stockflow-kafka-ui
-    user: root
     ports:
-    - 8085:8080
+      - "8085:8080"
     environment:
+      TZ: UTC
       KAFKA_CLUSTERS_0_NAME: stockflow-cluster
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
     depends_on:
-    - kafka
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
     networks:
-    - stockflow_net
+      - stockflow_net
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: stockflow-postgres
+    command: ["-c", "timezone=UTC"]
+    ports:
+      - "5433:5432"
+    environment:
+      TZ: UTC
+      PGTZ: UTC
+      POSTGRES_USER: ${POSTGRES_USER:-stockflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-stockflow_gold}
+    volumes:
+      - stockflow_pg_data:/var/lib/postgresql/data
+      - ./infra/db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-stockflow} -d $${POSTGRES_DB:-stockflow_gold}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.75
+    networks:
+      - stockflow_net
+
+  # ============================================================
+  # STREAMING PIPELINE (Profile: streaming — built & verified in Phase 3)
+  # TODO (Phase 2): Add lightweight APScheduler service (yahoo_batch + patch_missing_1m)
+  # ============================================================
   producer:
+    profiles: ["streaming"]
     build:
       context: .
       dockerfile: Dockerfile.stream
     container_name: stockflow-producer
     command: python -m src.ingestion.finnhub_producer
     env_file: .env
-    volumes:
-    - .:/app
-    depends_on:
-    - kafka
-    networks:
-    - stockflow_net
-    restart: unless-stopped
     environment:
+      TZ: UTC
       POSTGRES_HOST: postgres
-      POSTGRES_PORT: '5432'
+      POSTGRES_PORT: "5432"
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
+    networks:
+      - stockflow_net
+
   bronze-stream:
+    profiles: ["streaming"]
     build:
       context: .
       dockerfile: Dockerfile.stream
     container_name: stockflow-bronze
     command: python -m src.streaming.bronze_stream
     env_file: .env
-    volumes:
-    - .:/app
-    depends_on:
-    - kafka
-    networks:
-    - stockflow_net
-    restart: unless-stopped
     environment:
+      TZ: UTC
       POSTGRES_HOST: postgres
-      POSTGRES_PORT: '5432'
+      POSTGRES_PORT: "5432"
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
+    networks:
+      - stockflow_net
+
   silver-stream:
+    profiles: ["streaming"]
     build:
       context: .
       dockerfile: Dockerfile.stream
     container_name: stockflow-silver
     command: python -m src.streaming.silver_stream
     env_file: .env
-    volumes:
-    - .:/app
-    depends_on:
-    - kafka
-    networks:
-    - stockflow_net
-    restart: unless-stopped
     environment:
+      TZ: UTC
       POSTGRES_HOST: postgres
-      POSTGRES_PORT: '5432'
+      POSTGRES_PORT: "5432"
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
+    networks:
+      - stockflow_net
+
   gold-stream:
+    profiles: ["streaming"]
     build:
       context: .
-      dockerfile: Dockerfile.stream
+      dockerfile: Dockerfile.gold
     container_name: stockflow-gold
     command: python -m src.streaming.gold_stream
     env_file: .env
-    volumes:
-    - .:/app
-    depends_on:
-    - postgres
-    - kafka
-    networks:
-    - stockflow_net
-    restart: unless-stopped
     environment:
+      TZ: UTC
       POSTGRES_HOST: postgres
-      POSTGRES_PORT: '5432'
+      POSTGRES_PORT: "5432"
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 1536m
+    cpus: 1.5
+    networks:
+      - stockflow_net
+
+  # ============================================================
+  # INDEPENDENT OBSERVABILITY — TIG STACK (Profile: observability)
+  # Total RAM ceiling: 512m + 384m + 128m = 1024m (~1.0 GB)
+  # Ports isolated from EcomFlow (3001/8086/8125): Grafana 3002, InfluxDB 8087
+  # ============================================================
+  influxdb:
+    profiles: ["observability"]
+    image: influxdb:2.7
+    container_name: stockflow-influxdb
+    ports:
+      - "8087:8086"
+    environment:
+      TZ: UTC
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${STOCKFLOW_INFLUXDB_USER:-stockflow_admin}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${STOCKFLOW_INFLUXDB_PASSWORD}
+      DOCKER_INFLUXDB_INIT_ORG: ${STOCKFLOW_INFLUXDB_ORG:-stockflow}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${STOCKFLOW_INFLUXDB_BUCKET:-stockflow_metrics}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${STOCKFLOW_INFLUXDB_TOKEN}
+    volumes:
+      - stockflow_influxdb_data:/var/lib/influxdb2
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.5
+    networks:
+      - stockflow_net
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana:11.2.0
+    container_name: stockflow-grafana
+    ports:
+      - "3002:3000"
+    environment:
+      TZ: UTC
+      GF_SECURITY_ADMIN_USER: ${GF_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_ADMIN_PASSWORD}
+      POSTGRES_USER: ${POSTGRES_USER:-stockflow}
+      POSTGRES_DB: ${POSTGRES_DB:-stockflow_gold}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      STOCKFLOW_INFLUXDB_ORG: ${STOCKFLOW_INFLUXDB_ORG:-stockflow}
+      STOCKFLOW_INFLUXDB_BUCKET: ${STOCKFLOW_INFLUXDB_BUCKET:-stockflow_metrics}
+      STOCKFLOW_INFLUXDB_TOKEN: ${STOCKFLOW_INFLUXDB_TOKEN}
+    volumes:
+      - stockflow_grafana_data:/var/lib/grafana
+      - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      influxdb:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health > /dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
+    networks:
+      - stockflow_net
+
   telegraf:
-    image: telegraf:latest
+    profiles: ["observability"]
+    image: telegraf:1.32
     container_name: stockflow-telegraf
     environment:
-      INFLUXDB_URL: http://ecomflow-influxdb:8086
-      INFLUXDB_TOKEN: 5_l720hwU8A1CC1T-7dn3EsAC7EsAYJstLlxhBeD3ewmoKvJJT5H3x3Yi227jnb6XeJu1OaErvJds3Z5xIm-sQ==
-      INFLUXDB_ORG: ecomflow
-      INFLUXDB_BUCKET: stockflow_metrics
+      TZ: UTC
+      STOCKFLOW_INFLUXDB_URL: http://influxdb:8086
+      STOCKFLOW_INFLUXDB_ORG: ${STOCKFLOW_INFLUXDB_ORG:-stockflow}
+      STOCKFLOW_INFLUXDB_BUCKET: ${STOCKFLOW_INFLUXDB_BUCKET:-stockflow_metrics}
+      STOCKFLOW_INFLUXDB_TOKEN: ${STOCKFLOW_INFLUXDB_TOKEN}
     volumes:
-    - ./telegraf.conf:/etc/telegraf/telegraf.conf:ro
-    - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks:
-    - stockflow_net
-    - ecomflow-observability
+      - ./infra/observability/telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+    depends_on:
+      influxdb:
+        condition: service_healthy
     restart: unless-stopped
-    user: root
-    privileged: true
+    mem_limit: 128m
+    cpus: 0.25
+    networks:
+      - stockflow_net
+
+volumes:
+  stockflow_pg_data:
+  stockflow_kafka_data:
+  stockflow_influxdb_data:
+  stockflow_grafana_data:
+
 networks:
   stockflow_net:
     driver: bridge
-  ecomflow-observability:
-    external: true
-    name: ecomflow-observability
