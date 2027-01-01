@@ -1,0 +1,16 @@
+# StockFlow Gold Layer Dependencies (PySpark Structured Streaming on Python 3.9)
+
+# PySpark & Delta Lake Spark Connector
+pyspark==3.5.0
+delta-spark==3.1.0
+
+# Dataframes & Arrow Interop
+numpy==1.26.4
+pandas==2.2.0
+pyarrow==21.0.0
+
+# Gold PostgreSQL Driver
+psycopg2-binary==2.9.12
+
+# Environment Utilities
+python-dotenv==1.0.0

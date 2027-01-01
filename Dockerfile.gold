@@ -1,0 +1,22 @@
+FROM python:3.9-slim
+
+ENV TZ=UTC \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    IVY_CACHE_DIR=/opt/spark-ivy
+
+# Minimal headless Java runtime required by PySpark 3.5.0
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends default-jre-headless procps && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p "${IVY_CACHE_DIR}"
+
+WORKDIR /app
+
+COPY requirements-gold.txt .
+RUN pip install --no-cache-dir -r requirements-gold.txt
+
+COPY src/ ./src/
+
+CMD ["python"]
