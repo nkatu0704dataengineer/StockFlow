@@ -2,16 +2,48 @@
 Kafka message schema definitions for StockFlow.
 
 Defines the standardized trade message structure used across
-the entire pipeline: Producer -> Kafka -> Spark Consumer -> S3.
+the entire pipeline: Producer -> Kafka -> Bronze -> Silver -> Gold.
 """
 
 from __future__ import annotations
 
-import uuid
-import time
-from dataclasses import dataclass, field, asdict
-from typing import Optional
 import json
+import math
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Any, List
+
+
+def _parse_finite_float(value: Any, field_name: str) -> float:
+    """Convert value to a finite float, rejecting None, booleans, NaN, and Inf."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name}: {value!r}")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"Non-finite {field_name}: {value!r}")
+    return parsed
+
+
+def _parse_positive_int(value: Any, field_name: str) -> int:
+    """Convert value to a positive integer epoch timestamp."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name}: {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Non-finite {field_name}: {value!r}")
+    parsed = int(value)
+    if parsed <= 0:
+        raise ValueError(f"Non-positive {field_name}: {value!r}")
+    return parsed
+
+
+def _parse_trade_conditions(raw_conditions: Any) -> List[str]:
+    """Normalize Finnhub trade conditions ('c'), turning None/missing into []."""
+    if not raw_conditions:
+        return []
+    if isinstance(raw_conditions, list):
+        return [str(code) for code in raw_conditions if code is not None]
+    return [str(raw_conditions)]
 
 
 @dataclass(frozen=True)
@@ -19,28 +51,8 @@ class TradeMessage:
     """
     Normalized trade message published to Kafka.
 
-    This schema transforms Finnhub's compact WebSocket payload
-    (single-letter keys like 'p', 's', 't', 'v') into a
-    human-readable, self-documenting structure.
-
-    Attributes
-    ----------
-    event_id : str
-        UUID v4 for deduplication in downstream Spark jobs.
-    symbol : str
-        Stock ticker symbol (e.g., 'AAPL', 'TSLA').
-    price : float
-        Trade execution price.
-    volume : float
-        Number of shares traded.
-    trade_conditions : list[str]
-        Exchange-specific trade condition codes.
-    source_timestamp : int
-        Epoch milliseconds when the trade occurred on the exchange
-        (provided by Finnhub).
-    ingestion_timestamp : int
-        Epoch milliseconds when our Producer received and published
-        the message. Used to measure system latency.
+    Transforms Finnhub's compact WebSocket payload (single-letter keys
+    like 'p', 's', 't', 'v', 'c') into a self-documenting structure.
     """
 
     symbol: str
@@ -48,7 +60,7 @@ class TradeMessage:
     volume: float
     source_timestamp: int
     event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
-    trade_conditions: list[str] = field(default_factory=list)
+    trade_conditions: List[str] = field(default_factory=list)
     ingestion_timestamp: int = field(default_factory=lambda: int(time.time() * 1000))
 
     def to_json(self) -> str:
@@ -72,25 +84,28 @@ class TradeMessage:
     @classmethod
     def from_finnhub(cls, raw: dict) -> TradeMessage:
         """
-        Factory: build a TradeMessage from a single Finnhub trade object.
+        Build a validated TradeMessage from a single Finnhub trade object.
 
         Finnhub WebSocket sends:
             {"p": 150.25, "s": "AAPL", "t": 1629837237123, "v": 12.5, "c": ["1"]}
-
-        Parameters
-        ----------
-        raw : dict
-            A single element from the Finnhub 'data' array.
-
-        Returns
-        -------
-        TradeMessage
-            Normalized, enriched trade message ready for Kafka.
+        Note: Finnhub frequently sends ``"c": null`` for crypto pairs.
         """
+        if not isinstance(raw, dict):
+            raise TypeError(f"Expected dict trade payload, got {type(raw).__name__}")
+
+        raw_symbol = raw.get("s")
+        if not isinstance(raw_symbol, str) or not raw_symbol.strip():
+            raise ValueError(f"Invalid symbol: {raw_symbol!r}")
+
+        price = _parse_finite_float(raw.get("p"), "price")
+        volume = _parse_finite_float(raw.get("v"), "volume")
+        source_ts = _parse_positive_int(raw.get("t"), "source_timestamp")
+        conditions = _parse_trade_conditions(raw.get("c") or [])
+
         return cls(
-            symbol=raw["s"],
-            price=float(raw["p"]),
-            volume=float(raw["v"]),
-            source_timestamp=int(raw["t"]),
-            trade_conditions=raw.get("c", []),
+            symbol=raw_symbol.strip(),
+            price=price,
+            volume=volume,
+            source_timestamp=source_ts,
+            trade_conditions=conditions,
         )
