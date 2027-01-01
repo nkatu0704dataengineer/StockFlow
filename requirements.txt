@@ -1,4 +1,4 @@
-﻿# StockFlow Lightweight Stream, Ingestion & Scheduler Dependencies (Python 3.9)
+# StockFlow Lightweight Stream, Ingestion & Scheduler Dependencies (Python 3.9)
 
 # Real-time Message Broker & WebSocket Ingestion
 confluent-kafka==2.3.0
