@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import sys
+import threading
 from datetime import timezone
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import pandas as pd
 import psycopg2
@@ -36,6 +38,7 @@ from psycopg2.extras import execute_values
 from src.config.settings import (
     AWS_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY,
+    GOLD_WAIT_SILVER_SECONDS,
     POSTGRES_DB,
     POSTGRES_HOST,
     POSTGRES_PASSWORD,
@@ -286,11 +289,98 @@ def write_to_postgres_foreach(batch_df: Any, batch_id: int) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Startup Guard: Wait for Silver Delta Table (prevents crash-loop on empty S3)
+# ---------------------------------------------------------------------------
+_MISSING_DELTA_MARKERS = (
+    "DELTA_SCHEMA_NOT_SET",
+    "is not a Delta table",
+    "Path does not exist",
+    "FileNotFoundException",
+    "NoSuchKey",
+)
+
+
+def is_missing_delta_error(exc: Exception) -> bool:
+    """Return True if exception indicates the Delta path/schema does not exist yet."""
+    msg = str(exc)
+    return any(marker in msg for marker in _MISSING_DELTA_MARKERS)
+
+
+def _default_is_delta_table(spark: Any, silver_uri: str) -> bool:
+    from delta.tables import DeltaTable
+
+    return bool(DeltaTable.isDeltaTable(spark, silver_uri))
+
+
+def wait_for_silver_table(
+    spark: Any,
+    silver_uri: str,
+    poll_interval_s: int = GOLD_WAIT_SILVER_SECONDS,
+    stop_event: Optional[threading.Event] = None,
+    check_fn: Optional[Callable[[Any, str], bool]] = None,
+) -> bool:
+    """
+    Poll until the Silver Delta Lake table exists at ``silver_uri`` or shutdown
+    is requested via ``stop_event``.
+
+    Returns True when the table is ready, or False if stopped cleanly before ready.
+    Non-missing errors (e.g. IAM/AccessDenied/S3 credentials) are logged and re-raised
+    rather than swallowed.
+    """
+    event = stop_event or threading.Event()
+    checker = check_fn or _default_is_delta_table
+    interval = max(1, int(poll_interval_s))
+
+    while not event.is_set():
+        try:
+            if checker(spark, silver_uri):
+                logger.info("Silver Delta table detected at %s.", silver_uri)
+                return True
+        except Exception as exc:
+            if not is_missing_delta_error(exc):
+                logger.error(
+                    "Fatal error checking Silver Delta table at %s: %s",
+                    silver_uri,
+                    exc,
+                    exc_info=True,
+                )
+                raise
+            logger.debug("Silver Delta table not ready yet (%s): %s", silver_uri, exc)
+
+        logger.info(
+            "Waiting for Silver Delta table at %s (retry in %ds)...",
+            silver_uri,
+            interval,
+        )
+        if event.wait(interval):
+            break
+
+    logger.info("Shutdown requested while waiting for Silver Delta table.")
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Main Spark Application
 # ---------------------------------------------------------------------------
 def run_gold_stream() -> None:
     validate_settings("gold")
     init_database()
+
+    stop_event = threading.Event()
+    active_query: dict[str, Any] = {"query": None}
+
+    def _signal_handler(signum: int, frame: Any) -> None:
+        logger.info("Received signal %d, shutting down Gold Stream...", signum)
+        stop_event.set()
+        q = active_query.get("query")
+        if q is not None:
+            try:
+                q.stop()
+            except Exception as exc:
+                logger.debug("Error stopping streaming query: %s", exc)
+
+    signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _signal_handler)
 
     # Lazy PySpark imports so offline unit tests can import pure helpers without JVM
     from pyspark.sql import SparkSession
@@ -323,61 +413,73 @@ def run_gold_stream() -> None:
     spark = spark_builder.getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
 
-    logger.info("Reading Silver Delta Lake stream from %s...", SILVER_URI)
-    df = spark.readStream.format("delta").load(SILVER_URI)
-    df = (
-        df.withColumn("trade_time_ts", F.to_timestamp(F.col("trade_time")))
-        .withColumn("asset_class", F.lower(F.col("asset_class")))
-    )
+    try:
+        if not wait_for_silver_table(
+            spark,
+            SILVER_URI,
+            poll_interval_s=GOLD_WAIT_SILVER_SECONDS,
+            stop_event=stop_event,
+        ):
+            return
 
-    # Stateful 1-minute aggregation with 5-minute UTC watermark.
-    # Open/Close tie-break deterministically on (source_timestamp, ingestion_timestamp, event_id).
-    # VWAP guards against zero-volume division and yields SQL NULL instead of NaN/0.0.
-    order_struct = F.struct(
-        F.col("source_timestamp"),
-        F.col("ingestion_timestamp"),
-        F.col("event_id"),
-        F.col("price"),
-    )
-    total_volume = F.sum(F.col("volume"))
-
-    agg_df = (
-        df.withWatermark("trade_time_ts", "5 minutes")
-        .groupBy(
-            F.window(F.col("trade_time_ts"), "1 minute"),
-            F.col("symbol"),
-            F.col("asset_class"),
+        logger.info("Reading Silver Delta Lake stream from %s...", SILVER_URI)
+        df = spark.readStream.format("delta").load(SILVER_URI)
+        df = (
+            df.withColumn("trade_time_ts", F.to_timestamp(F.col("trade_time")))
+            .withColumn("asset_class", F.lower(F.col("asset_class")))
         )
-        .agg(
-            F.min(order_struct).getField("price").alias("open"),
-            F.max(F.col("price")).alias("high"),
-            F.min(F.col("price")).alias("low"),
-            F.max(order_struct).getField("price").alias("close"),
-            total_volume.alias("volume"),
-            F.when(
-                total_volume > 0,
-                F.sum(F.col("price") * F.col("volume")) / total_volume,
+
+        # Stateful 1-minute aggregation with 5-minute UTC watermark.
+        # Open/Close tie-break deterministically on (source_timestamp, ingestion_timestamp, event_id).
+        # VWAP guards against zero-volume division and yields SQL NULL instead of NaN/0.0.
+        order_struct = F.struct(
+            F.col("source_timestamp"),
+            F.col("ingestion_timestamp"),
+            F.col("event_id"),
+            F.col("price"),
+        )
+        total_volume = F.sum(F.col("volume"))
+
+        agg_df = (
+            df.withWatermark("trade_time_ts", "5 minutes")
+            .groupBy(
+                F.window(F.col("trade_time_ts"), "1 minute"),
+                F.col("symbol"),
+                F.col("asset_class"),
             )
-            .otherwise(F.lit(None).cast("double"))
-            .alias("vwap"),
-            F.count("*").alias("tick_count"),
+            .agg(
+                F.min(order_struct).getField("price").alias("open"),
+                F.max(F.col("price")).alias("high"),
+                F.min(F.col("price")).alias("low"),
+                F.max(order_struct).getField("price").alias("close"),
+                total_volume.alias("volume"),
+                F.when(
+                    total_volume > 0,
+                    F.sum(F.col("price") * F.col("volume")) / total_volume,
+                )
+                .otherwise(F.lit(None).cast("double"))
+                .alias("vwap"),
+                F.count("*").alias("tick_count"),
+            )
+            .withColumn("window_start", F.col("window.start"))
+            .drop("window")
         )
-        .withColumn("window_start", F.col("window.start"))
-        .drop("window")
-    )
 
-    logger.info(
-        "Starting Streaming Query to PostgreSQL | checkpoint=%s", CHECKPOINT_DIR
-    )
-    query = (
-        agg_df.writeStream.outputMode("update")
-        .foreachBatch(write_to_postgres_foreach)
-        .option("checkpointLocation", CHECKPOINT_DIR)
-        .trigger(processingTime="30 seconds")
-        .start()
-    )
-
-    query.awaitTermination()
+        logger.info(
+            "Starting Streaming Query to PostgreSQL | checkpoint=%s", CHECKPOINT_DIR
+        )
+        query = (
+            agg_df.writeStream.outputMode("update")
+            .foreachBatch(write_to_postgres_foreach)
+            .option("checkpointLocation", CHECKPOINT_DIR)
+            .trigger(processingTime="30 seconds")
+            .start()
+        )
+        active_query["query"] = query
+        query.awaitTermination()
+    finally:
+        spark.stop()
+        logger.info("Gold Stream stopped cleanly.")
 
 
 if __name__ == "__main__":

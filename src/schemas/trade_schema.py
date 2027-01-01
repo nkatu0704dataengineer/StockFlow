@@ -12,7 +12,7 @@ import math
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, List
+from typing import Any, Dict, List, Optional
 
 
 def _parse_finite_float(value: Any, field_name: str) -> float:
@@ -25,8 +25,16 @@ def _parse_finite_float(value: Any, field_name: str) -> float:
     return parsed
 
 
+def _parse_positive_float(value: Any, field_name: str) -> float:
+    """Convert value to a strictly positive finite float."""
+    parsed = _parse_finite_float(value, field_name)
+    if parsed <= 0:
+        raise ValueError(f"Non-positive {field_name}: {value!r}")
+    return parsed
+
+
 def _parse_positive_int(value: Any, field_name: str) -> int:
-    """Convert value to a positive integer epoch timestamp."""
+    """Convert value to a positive integer epoch timestamp or trade ID."""
     if value is None or isinstance(value, bool):
         raise ValueError(f"Invalid {field_name}: {value!r}")
     if isinstance(value, float) and not math.isfinite(value):
@@ -51,8 +59,8 @@ class TradeMessage:
     """
     Normalized trade message published to Kafka.
 
-    Transforms Finnhub's compact WebSocket payload (single-letter keys
-    like 'p', 's', 't', 'v', 'c') into a self-documenting structure.
+    Transforms exchange WebSocket payloads (Finnhub or Binance) into a
+    single canonical structure with fixed schema across Bronze/Silver/Gold.
     """
 
     symbol: str
@@ -109,3 +117,65 @@ class TradeMessage:
             source_timestamp=source_ts,
             trade_conditions=conditions,
         )
+
+    @classmethod
+    def from_binance(cls, payload: dict) -> Optional[TradeMessage]:
+        """
+        Build a validated TradeMessage from a Binance public WebSocket payload.
+
+        Supports both combined-stream envelopes:
+            {"stream": "btcusdt@trade", "data": {"e": "trade", "s": "BTCUSDT", ...}}
+        and raw trade payloads:
+            {"e": "trade", "s": "BTCUSDT", "t": 12345, "p": "49058.78", "q": "0.01", "T": 1798818995119}
+
+        Returns ``None`` for non-trade events (e.g., subscription acks or other event types).
+        Uses Binance's per-symbol trade ID ``t`` in ``event_id`` to stay collision-free
+        even when multiple trades occur within the same millisecond.
+        """
+        if not isinstance(payload, dict):
+            raise TypeError(f"Expected dict payload, got {type(payload).__name__}")
+
+        data = payload.get("data") if "stream" in payload and isinstance(payload.get("data"), dict) else payload
+
+        if data.get("e") != "trade":
+            return None
+
+        raw_symbol = data.get("s")
+        if not isinstance(raw_symbol, str) or not raw_symbol.strip():
+            raise ValueError(f"Invalid Binance symbol: {raw_symbol!r}")
+
+        canonical_symbol = raw_symbol.strip().upper()
+        if not canonical_symbol.startswith("BINANCE:"):
+            canonical_symbol = f"BINANCE:{canonical_symbol}"
+
+        price = _parse_positive_float(data.get("p"), "price")
+        volume = _parse_positive_float(data.get("q"), "volume")
+        source_ts = _parse_positive_int(data.get("T"), "source_timestamp")
+
+        raw_trade_id = data.get("t")
+        if raw_trade_id is not None:
+            trade_id = _parse_positive_int(raw_trade_id, "trade_id")
+            event_id = f"binance:{canonical_symbol}:{trade_id}"
+        else:
+            event_id = str(uuid.uuid4())
+
+        return cls(
+            symbol=canonical_symbol,
+            price=price,
+            volume=volume,
+            source_timestamp=source_ts,
+            event_id=event_id,
+            trade_conditions=[],
+        )
+
+
+def parse_binance_trade(payload: dict) -> Optional[Dict[str, Any]]:
+    """
+    Pure helper parsing a Binance WS trade payload into a canonical TradeMessage dict.
+
+    Matches the exact 7-key schema of ``asdict(TradeMessage.from_finnhub(...))``:
+    ``symbol``, ``price``, ``volume``, ``source_timestamp``, ``event_id``,
+    ``trade_conditions``, ``ingestion_timestamp``.
+    """
+    msg = TradeMessage.from_binance(payload)
+    return asdict(msg) if msg is not None else None

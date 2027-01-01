@@ -77,6 +77,10 @@ SILVER_CHECKPOINT_PATH: str = os.getenv(
 ).strip()
 MAX_FILES_PER_BATCH: int = int(os.getenv("MAX_FILES_PER_BATCH", "30"))
 PATCH_LOOKBACK_HOURS: int = int(os.getenv("PATCH_LOOKBACK_HOURS", "48"))
+ENABLE_BINANCE_WS: bool = (
+    os.getenv("ENABLE_BINANCE_WS", "true").strip().lower() == "true"
+)
+GOLD_WAIT_SILVER_SECONDS: int = int(os.getenv("GOLD_WAIT_SILVER_SECONDS", "20"))
 
 # === Role-based Required Environment Variables ===
 _ROLE_REQUIRED_VARS: Dict[str, List[str]] = {

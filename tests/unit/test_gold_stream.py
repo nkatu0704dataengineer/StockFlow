@@ -157,3 +157,61 @@ class TestForeachBatchErrorHandling:
 
         fake_conn.rollback.assert_called_once()
         fake_conn.close.assert_called_once()
+
+
+class TestWaitForSilverTable:
+    def test_retries_on_false_and_missing_delta_error_then_succeeds(self):
+        import threading
+
+        calls = {"n": 0}
+
+        def fake_check(spark, uri):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return False
+            if calls["n"] == 2:
+                raise RuntimeError("[DELTA_SCHEMA_NOT_SET] Table schema is not set.")
+            return True
+
+        ready = gold_stream.wait_for_silver_table(
+            spark=None,
+            silver_uri="s3a://bucket/silver/trades",
+            poll_interval_s=0,
+            stop_event=threading.Event(),
+            check_fn=fake_check,
+        )
+        assert ready is True
+        assert calls["n"] == 3
+
+    def test_returns_false_immediately_when_stop_event_is_set(self):
+        import threading
+
+        stop = threading.Event()
+
+        def fake_check(spark, uri):
+            stop.set()
+            return False
+
+        ready = gold_stream.wait_for_silver_table(
+            spark=None,
+            silver_uri="s3a://bucket/silver/trades",
+            poll_interval_s=10,
+            stop_event=stop,
+            check_fn=fake_check,
+        )
+        assert ready is False
+
+    def test_reraises_fatal_iam_or_auth_error(self):
+        import threading
+
+        def fake_check(spark, uri):
+            raise RuntimeError("com.amazonaws.services.s3.model.AmazonS3Exception: Access Denied (403)")
+
+        with pytest.raises(RuntimeError, match="Access Denied"):
+            gold_stream.wait_for_silver_table(
+                spark=None,
+                silver_uri="s3a://bucket/silver/trades",
+                poll_interval_s=1,
+                stop_event=threading.Event(),
+                check_fn=fake_check,
+            )
